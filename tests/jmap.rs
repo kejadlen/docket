@@ -870,6 +870,56 @@ async fn a_rejected_token_fails_the_sync() {
     assert!(store.accounts().unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn only_transient_http_failures_are_retryable() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route(
+            "/status/{code}",
+            get(
+                |axum::extract::Path(code): axum::extract::Path<u16>| async move {
+                    StatusCode::from_u16(code).unwrap()
+                },
+            ),
+        )
+        .route("/garbled", get(|| async { "{" }));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let household = credential(&dir, "household", HOUSEHOLD_TOKEN);
+    let store = Store::open_in_memory(Clock::System).unwrap();
+    let retryable = async |url: String| {
+        Client::new(url)
+            .unwrap()
+            .sync_account(&household, &store)
+            .await
+            .unwrap_err()
+            .is_retryable()
+    };
+
+    for code in [500, 503, 429, 408] {
+        assert!(
+            retryable(format!("http://{addr}/status/{code}")).await,
+            "{code}"
+        );
+    }
+    for code in [401, 403, 404] {
+        assert!(
+            !retryable(format!("http://{addr}/status/{code}")).await,
+            "{code}"
+        );
+    }
+    assert!(!retryable(format!("http://{addr}/garbled")).await);
+
+    // Nothing listens on a port whose listener is gone.
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gone = closed.local_addr().unwrap();
+    drop(closed);
+    assert!(retryable(format!("http://{gone}/session")).await);
+}
+
 /// The imported message with the given Message-ID, if any.
 fn the(store: &Store, message_id: &str) -> Option<docket::model::Message> {
     store

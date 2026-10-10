@@ -57,6 +57,14 @@ pub enum JmapError {
         detail: String,
     },
 
+    /// A method-level error reply (RFC 8620 §3.6.2).
+    #[error("{method} failed: {kind}{}", described(.description))]
+    Method {
+        method: &'static str,
+        kind: String,
+        description: Option<String>,
+    },
+
     #[error("{method} cannot calculate changes since the given state")]
     CannotCalculateChanges { method: &'static str },
 
@@ -65,6 +73,43 @@ pub enum JmapError {
 
     #[error("the token was rejected (401): wrong or revoked for this account")]
     Unauthorized,
+}
+
+impl JmapError {
+    /// Whether asking again could succeed. Everything else fails the
+    /// same way until someone changes the code, config, or token.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            JmapError::Http(err) => match err.status() {
+                Some(status) => {
+                    status.is_server_error()
+                        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+                }
+                None => err.is_timeout() || err.is_connect() || err.is_request() || err.is_body(),
+            },
+            // RFC 8620 §3.6.2's transient method errors.
+            JmapError::Method { kind, .. } => {
+                matches!(
+                    kind.as_str(),
+                    "serverUnavailable" | "serverFail" | "serverPartialFail"
+                )
+            }
+            JmapError::TokenFile(_)
+            | JmapError::Malformed { .. }
+            | JmapError::Reply { .. }
+            | JmapError::CannotCalculateChanges { .. }
+            | JmapError::NoMailAccount { .. }
+            | JmapError::Unauthorized => false,
+        }
+    }
+}
+
+fn described(description: &Option<String>) -> String {
+    description
+        .as_deref()
+        .map(|description| format!(": {description}"))
+        .unwrap_or_default()
 }
 
 /// A token's session, as the server reports it (RFC 8620 §3). Only what
@@ -212,9 +257,10 @@ fn parse_reply(method: &'static str, json: &str) -> Result<Value, JmapError> {
                 Err(if err.kind == "cannotCalculateChanges" {
                     JmapError::CannotCalculateChanges { method }
                 } else {
-                    match err.description {
-                        Some(description) => detail(format!("{}: {description}", err.kind)),
-                        None => detail(err.kind),
+                    JmapError::Method {
+                        method,
+                        kind: err.kind,
+                        description: err.description,
                     }
                 })
             }

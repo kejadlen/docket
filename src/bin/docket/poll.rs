@@ -6,17 +6,35 @@
 
 use std::time::Duration;
 
+use docket::Error;
 use docket::jmap::{Client, Credential, Sync};
 use docket::store::Store;
+use tokio::task::JoinSet;
 
 /// "Within a minute or so" with headroom for the fetches a cycle makes.
 const INTERVAL: Duration = Duration::from_secs(30);
 
-/// Runs the loop in the background. Errors are logged and retried on
-/// the next tick — a blip must not take syncing down with it — at
-/// error level, so each failure reaches Sentry.
-pub fn spawn(client: Client, credential: Credential, store: Store, sync: Sync) {
-    tokio::spawn(async move {
+/// Why a credential's loop ended.
+#[derive(Debug, thiserror::Error, miette::Diagnostic)]
+#[error("polling {credential} stopped: {source}")]
+pub struct Stopped {
+    credential: String,
+    #[source]
+    source: Error,
+}
+
+/// Runs the loop in the background. A retryable error is logged and
+/// retried on the next tick — a blip must not take syncing down with
+/// it — at error level, so each failure reaches Sentry. Any other error
+/// ends the loop, since every tick would fail the same way.
+pub fn spawn(
+    polls: &mut JoinSet<Stopped>,
+    client: Client,
+    credential: Credential,
+    store: Store,
+    sync: Sync,
+) {
+    polls.spawn(async move {
         let name = credential.name.clone();
         let mut sync = sync;
         loop {
@@ -28,8 +46,14 @@ pub fn spawn(client: Client, credential: Credential, store: Store, sync: Sync) {
                 Ok(counts) => {
                     tracing::info!(credential = %name, ?counts, "poll");
                 }
-                Err(err) => {
+                Err(err) if err.is_retryable() => {
                     tracing::error!(credential = %name, %err, "poll failed; retrying next tick");
+                }
+                Err(source) => {
+                    return Stopped {
+                        credential: name,
+                        source,
+                    };
                 }
             }
         }

@@ -57,13 +57,14 @@ async fn run(config: config::Config) -> miette::Result<()> {
     // to quietly leave out. Each sync then polls for changes in the
     // background.
     let jmap = docket::jmap::Client::fastmail().into_diagnostic()?;
+    let mut polls = tokio::task::JoinSet::new();
     for credential in config.credentials.iter().cloned() {
         let sync = jmap
             .sync_account(&credential, &store)
             .await
             .into_diagnostic()
             .wrap_err_with(|| format!("opening the JMAP session for {}", credential.name))?;
-        poll::spawn(jmap.clone(), credential, store.clone(), sync);
+        poll::spawn(&mut polls, jmap.clone(), credential, store.clone(), sync);
     }
     let state = docket::routes::AppState::new(store);
     #[cfg(feature = "dev")]
@@ -74,12 +75,22 @@ async fn run(config: config::Config) -> miette::Result<()> {
     let listener = TcpListener::bind(config.bind).await.into_diagnostic()?;
     tracing::info!(addr = %config.bind, "listening");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .into_diagnostic()?;
+    // A stopped poll ends the process, so a broken credential fails
+    // loudly instead of serving stale mail.
+    let serve = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal());
+    tokio::select! {
+        served = serve => served.into_diagnostic(),
+        stopped = first_stopped(&mut polls) => Err(stopped),
+    }
+}
 
-    Ok(())
+/// Waits for a poll loop to end, forever when there are none.
+async fn first_stopped(polls: &mut tokio::task::JoinSet<poll::Stopped>) -> miette::Report {
+    match polls.join_next().await {
+        Some(Ok(stopped)) => miette::Report::new(stopped),
+        Some(Err(err)) => miette::Report::msg(format!("a poll task died: {err}")),
+        None => std::future::pending().await,
+    }
 }
 
 async fn shutdown_signal() {
